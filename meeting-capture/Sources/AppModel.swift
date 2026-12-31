@@ -267,6 +267,8 @@ final class AppModel: ObservableObject {
     private func key(_ client: AudioClient) -> String { client.bundleID ?? "name:\(client.applicationName)" }
 
     private func isIgnored(_ client: AudioClient) -> Bool {
+        // Media playback can make this service report an active Core Audio input.
+        if client.bundleID == "com.apple.MediaRemoteUIService" { return true }
         if suppressedClients.contains(client.processID) { return true }
         let value = key(client)
         if ignoredUntil[value, default: .distantPast] > Date() { return true }
