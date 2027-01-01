@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::Context;
 use serde::Serialize;
@@ -156,6 +157,7 @@ impl SearchIndex {
         query: &str,
         variants: &[String],
     ) -> anyhow::Result<RankedSearchResponse> {
+        let start = Instant::now();
         let formulations: Vec<String> = std::iter::once(query.to_owned())
             .chain(
                 variants
@@ -183,6 +185,7 @@ impl SearchIndex {
             scores
         })
         .await?;
+        let embed = Instant::now();
         let mut degraded = Vec::new();
         let query_vectors = match provider.embed(InputType::Query, &formulations).await {
             Ok(query_vectors) => {
@@ -199,6 +202,7 @@ impl SearchIndex {
                 None
             }
         };
+        let retrieval = Instant::now();
         let vector_index = Arc::clone(self);
         let vector_config = config.clone();
         let (mut ranked, documents) = retrieval_task(move || {
@@ -229,6 +233,7 @@ impl SearchIndex {
             (ranked, documents)
         })
         .await?;
+        let rerank = Instant::now();
         let mut rerank_scores = HashMap::new();
         match provider
             .rerank(query, &documents, config.search.limit)
@@ -273,6 +278,18 @@ impl SearchIndex {
                 }
             })
             .collect();
+        let end = Instant::now();
+        tracing::info!(
+            total_ms = (end - start).as_millis(),
+            lexical_ms = (embed - start).as_millis(),
+            embed_ms = (retrieval - embed).as_millis(),
+            retrieval_ms = (rerank - retrieval).as_millis(),
+            rerank_ms = (end - rerank).as_millis(),
+            formulations = formulations.len(),
+            candidates = documents.len(),
+            degraded = degraded.len(),
+            "ranked search"
+        );
         Ok(RankedSearchResponse { results, degraded })
     }
 

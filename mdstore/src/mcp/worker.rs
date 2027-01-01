@@ -119,10 +119,12 @@ pub(super) async fn handle(
         } => {
             if id.starts_with("retrieval-") {
                 anyhow::ensure!(assets.is_empty(), "retrieval results must be inline JSON");
-                state.store.with_retrieval(|queue, texts| {
+                let document = state.store.with_retrieval(|queue, texts| {
                     queue.complete(&id, &attempt, &outputs, texts)
                 })?;
-                state.store.notify_reindex();
+                if document {
+                    state.store.notify_reindex();
+                }
             } else {
                 state.store.complete_job(
                     &id,

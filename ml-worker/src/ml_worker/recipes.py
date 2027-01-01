@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import time
 
 from . import audio, text
 from .client import digest, local_path
@@ -104,7 +105,10 @@ def execute(assignment, root, *, scratch=None, inference=None):
         if len(outputs) != 1 or outputs[0].suffix != ".json":
             raise ValueError("text recipes require exactly one JSON output")
         run = inference or (text.embeddings if recipe == text.EMBED_RECIPE else text.rerank)
+        start = time.monotonic_ns()
         result = run(parameters)
+        if assignment.get("retrieval") and parameters.get("input_type") != "document":
+            result["inference_ms"] = (time.monotonic_ns() - start) // 1_000_000
         result["provenance"] = provenance
         json_output(outputs[0], result)
         return

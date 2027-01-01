@@ -37,6 +37,13 @@ and reranking. Document embedding jobs remain
 queued without an offline expiry and resume when workers return. Pending/failed jobs
 appear in `/health`; failed retrieval jobs support the existing retry operation.
 
+At info level, `ranked search` reports lexical matching, query embedding, vector
+and graph retrieval, and reranking times. For each interactive recipe, look for
+`retrieval cache hit` or `retrieval completed`. The latter splits time before
+the last claim (`queue_ms`) from claim through result persistence (`worker_ms`).
+Within that interval, updated workers report `inference_ms`, including text
+preparation and any shared batch wait.
+
 The default timeout is based on MacBook MLX batch-4 measurements: approximately
 8 seconds to rerank 30 passages of 400 tokens, plus allowances of 5 seconds for
 process startup/model loading, 15 seconds for queueing, and 2 seconds for polling

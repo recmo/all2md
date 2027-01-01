@@ -30,6 +30,8 @@ struct Job {
     parameters: Value,
     document: bool,
     deadline: u64,
+    submitted_at: Option<SystemTime>,
+    claimed_at: Option<SystemTime>,
     attempt: Option<String>,
     expires: u64,
     failures: u32,
@@ -148,6 +150,9 @@ impl Queue {
                 if !document && (job.deadline <= now() || job.error.is_some()) {
                     self.remove(&job)?;
                 } else if document || job.complete {
+                    if !document {
+                        tracing::info!(recipe, "retrieval cache hit");
+                    }
                     return Ok(id);
                 }
             }
@@ -167,6 +172,8 @@ impl Queue {
                     parameters,
                     document,
                     deadline: if document { u64::MAX } else { now() + timeout },
+                    submitted_at: (!document).then(SystemTime::now),
+                    claimed_at: None,
                     attempt: None,
                     expires: 0,
                     failures: 0,
@@ -321,6 +328,7 @@ impl Queue {
                 {
                     continue;
                 }
+                job.claimed_at = (!document).then(SystemTime::now);
                 job.attempt = Some(secret()?);
                 job.expires = now() + LEASE_SECONDS;
                 selected = Some(job.recipe.clone());
@@ -370,13 +378,14 @@ impl Queue {
         })
     }
 
+    /// Returns whether document vectors need reindexing.
     pub(crate) fn complete(
         &self,
         id: &str,
         attempt: &str,
         outputs: &BTreeMap<String, String>,
         texts: &HashSet<&str>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.locked(|| {
             let mut job = self.read(id)?;
             ensure!(Self::current(&job, texts), "stale retrieval input");
@@ -391,7 +400,7 @@ impl Queue {
                     fs::read_to_string(self.result_path(id)?)? == *output,
                     "conflicting completion replay"
                 );
-                return Ok(());
+                return Ok(job.document);
             }
             ensure!(job.expires > now(), "expired worker lease");
             let body: Value = serde_json::from_str(output)?;
@@ -403,7 +412,17 @@ impl Queue {
             validate_result(&job.recipe, &job.parameters, output)?;
             crate::store::write_atomic(&self.result_path(id)?, output.as_bytes())?;
             job.complete = true;
-            self.save(&job)
+            self.save(&job)?;
+            if let (Some(submitted), Some(claimed)) = (job.submitted_at, job.claimed_at) {
+                tracing::info!(
+                    recipe = %job.recipe,
+                    queue_ms = claimed.duration_since(submitted).unwrap_or_default().as_millis(),
+                    worker_ms = claimed.elapsed().unwrap_or_default().as_millis(),
+                    inference_ms = body["inference_ms"].as_u64(),
+                    "retrieval completed"
+                );
+            }
+            Ok(job.document)
         })
     }
 }
