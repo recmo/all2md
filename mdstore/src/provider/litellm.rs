@@ -150,6 +150,7 @@ mod tests {
 
     #[tokio::test]
     async fn index_reopen_and_search_without_a_worker() -> Result<()> {
+        let (sent, calls) = tokio::sync::mpsc::unbounded_channel();
         let app = Router::new()
             .route(
                 "/v1/embeddings",
@@ -157,16 +158,26 @@ mod tests {
                     assert_eq!(body["model"], EMBEDDING);
                     let text = body["input"][0].as_str().unwrap();
                     assert!(text == format!("{QUERY_PREFIX}Paris") || text.contains("France"));
-                    Json(json!({"data":[{"index":0,"embedding":vec![0.03125;1024]}]}))
+                    let mut embedding = vec![0.0; 1024];
+                    embedding[usize::from(text.contains("railway"))] = 1.0;
+                    Json(json!({"data":[{"index":0,"embedding":embedding}]}))
                 }),
             )
             .route(
                 "/v1/rerank",
-                post(|Json(body): Json<Value>| async move {
-                    assert_eq!(body["model"], RERANKER);
-                    assert_eq!(body["query"], "Paris");
-                    assert!(body["documents"][0].as_str().unwrap().contains("France"));
-                    Json(json!({"results":[{"index":0,"relevance_score":0.9}]}))
+                post(move |Json(body): Json<Value>| {
+                    sent.send(()).unwrap();
+                    async move {
+                        assert_eq!(body["model"], RERANKER);
+                        assert_eq!(body["query"], "Paris");
+                        assert_eq!(body["top_n"], 3);
+                        assert!(body["documents"][0].as_str().unwrap().contains("capital"));
+                        Json(json!({"results":[
+                            {"index":0,"relevance_score":0.90},
+                            {"index":1,"relevance_score":0.89},
+                            {"index":2,"relevance_score":0.88}
+                        ]}))
+                    }
                 }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -182,7 +193,7 @@ mod tests {
             edits: vec![EditOperation::Append {
                 path: "recording.md".into(),
                 anchor: None,
-                content: "Paris is the capital of France.\n".into(),
+                content: "## Paris\nThe capital of France.\n\n## Geography\nParis is in France.\n\n## Travel\nA railway links Paris to southern France.\n".into(),
             }],
             expected_commit: None,
             moves: vec![],
@@ -190,11 +201,36 @@ mod tests {
         store.reindex_missing().await?;
         drop(store);
         let store = open()?;
-        assert_eq!(store.status()?.vectors_ready, 1);
-        let response = store.search("Paris", &[]).await?;
-        assert!(response.degraded.is_empty(), "{:?}", response.degraded);
-        assert_eq!(response.results.len(), 1);
+        assert_eq!(store.status()?.vectors_ready, 3);
         assert!(store.jobs()?.is_empty());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/mcp", listener.local_addr()?);
+        let server = tokio::spawn(crate::serve_listener(listener, store));
+        for arguments in [
+            json!({"query":"Paris"}),
+            json!({"query":"Paris","rerank":true}),
+        ] {
+            let response: Value = reqwest::Client::new()
+                .post(&url)
+                .json(&json!({
+                    "jsonrpc":"2.0", "id":1, "method":"tools/call",
+                    "params":{"name":"search","arguments":arguments}
+                }))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let result = &response["result"]["structuredContent"];
+            assert_eq!(result["degraded"], json!([]));
+            let hits = result["results"].as_array().unwrap();
+            assert_eq!(hits.len(), 3);
+            // The heading wins, then a different topic beats a redundant passage.
+            assert!(hits[0]["excerpt"].as_str().unwrap().contains("capital"));
+            assert!(hits[1]["excerpt"].as_str().unwrap().contains("railway"));
+            assert_eq!(calls.len(), usize::from(arguments["rerank"] == true));
+        }
+        server.abort();
         gateway.abort();
         Ok(())
     }
