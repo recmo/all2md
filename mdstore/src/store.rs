@@ -1541,6 +1541,33 @@ fn request_digest(request: &ApplyEditsRequest) -> Result<String> {
 }
 
 impl StoreState {
+    fn published_paths(&self) -> impl Iterator<Item = &String> {
+        self.pages
+            .keys()
+            .chain(self.config_files.keys())
+            .chain(self.artifacts.assets.keys())
+    }
+
+    /// Resolve read aliases against the published snapshot, never the working tree.
+    pub(crate) fn directory_path(&self, path: &str) -> Option<String> {
+        if matches!(path, "." | "./") {
+            return Some("/".into());
+        }
+        if path.ends_with('/') {
+            return Some(path.to_owned());
+        }
+        if self.pages.contains_key(path)
+            || self.config_files.contains_key(path)
+            || self.artifacts.assets.contains_key(path)
+        {
+            return None;
+        }
+        let prefix = format!("{path}/");
+        self.published_paths()
+            .any(|file| file.starts_with(&prefix))
+            .then_some(prefix)
+    }
+
     /// Lists direct children of a directory in the published document tree.
     /// Root is `/`; other directory paths must end with `/`.
     pub(crate) fn get_directory(&self, path: &str) -> Result<Vec<String>> {
@@ -1574,12 +1601,7 @@ impl StoreState {
         };
         let mut children = std::collections::BTreeSet::new();
         let mut found = prefix.is_empty();
-        for file in self
-            .pages
-            .keys()
-            .chain(self.config_files.keys())
-            .chain(self.artifacts.assets.keys())
-        {
+        for file in self.published_paths() {
             let Some(relative) = file.strip_prefix(prefix) else {
                 continue;
             };

@@ -90,8 +90,9 @@ async fn read(
             let (job, attempt) = lease(&query)?;
             Some(state.store.leased_asset(job, attempt, &path)?)
         } else {
-            if path.ends_with('/') {
-                return json_read(&state.store.read_state().file_directory(&path)?, &headers);
+            let snapshot = state.store.read_state();
+            if let Some(directory) = snapshot.directory_path(&path) {
+                return json_read(&snapshot.file_directory(&directory)?, &headers);
             }
             validate_repo_path(&path)?;
             state.store.asset(&path).ok()
@@ -753,6 +754,40 @@ mod tests {
             b"old"
         );
     }
+    #[tokio::test]
+    async fn directory_reads_agree_across_mcp_and_http() {
+        let (_dir, app, _) = fixture();
+        let auth = ("authorization", "Bearer user");
+        let (status, _, _) = send(
+            &app,
+            "PUT",
+            "/projects/2026/index.md",
+            &[auth, ("if-none-match", "*")],
+            "# Project\n",
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "name":"read","arguments":{"path":[".", "/", "projects", "/projects/2026", "projects/2026/"]}
+        }});
+        let (_, _, bytes) = send(&app, "POST", "/mcp", &[auth], request.to_string()).await;
+        let response: Value = serde_json::from_slice(&bytes).unwrap();
+        let blocks = &response["result"]["content"];
+        assert!(blocks[1]["text"].as_str().unwrap().contains("/projects/"));
+        assert_eq!(blocks[1], blocks[2]);
+        assert_eq!(blocks[3]["text"], "/projects/2026/");
+        assert_eq!(blocks[4]["text"], "/projects/2026/index.md");
+        assert_eq!(blocks[4], blocks[5]);
+
+        for path in ["/projects/2026", "/path/projects/2026"] {
+            let (status, headers, body) = send(&app, "GET", path, &[auth], "").await;
+            let (_, canonical, listing) = send(&app, "GET", &format!("{path}/"), &[auth], "").await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(headers["etag"], canonical["etag"]);
+            assert_eq!(body, listing);
+        }
+    }
+
     #[tokio::test]
     async fn filesystem_writes_validate_and_use_etags() {
         let (_dir, app, store) = fixture();
