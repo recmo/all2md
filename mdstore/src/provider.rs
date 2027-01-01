@@ -1,3 +1,5 @@
+pub(crate) mod litellm;
+
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde::Deserialize;

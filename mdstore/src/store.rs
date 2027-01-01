@@ -306,9 +306,9 @@ impl Store {
                     (Arc::clone(provider), None)
                 } else {
                     let factory: fn(ProviderConfig, &Path) -> Arc<dyn RetrievalProvider> =
-                        worker_provider;
+                        retrieval_provider;
                     (
-                        worker_provider(config.provider.clone(), git_dir),
+                        retrieval_provider(config.provider.clone(), git_dir),
                         Some(factory),
                     )
                 };
@@ -1526,7 +1526,13 @@ fn embedding_context(config: &Config, page: &ParsedPage) -> Vec<String> {
         .collect()
 }
 
-fn worker_provider(config: ProviderConfig, git_dir: &Path) -> Arc<dyn RetrievalProvider> {
+fn retrieval_provider(config: ProviderConfig, git_dir: &Path) -> Arc<dyn RetrievalProvider> {
+    if let Ok(base) = std::env::var("MDSTORE_LITELLM_BASE_URL") {
+        return Arc::new(crate::provider::litellm::LiteLlm::new(
+            base,
+            config.request_timeout_seconds,
+        ));
+    }
     Arc::new(WorkerProvider::new(config, git_dir))
 }
 

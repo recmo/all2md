@@ -6,7 +6,9 @@ MCP exposes `read`, `search`, and `edit`. Reads return a snapshot commit and num
 
 ## ML workers and file resources
 
-All search inference runs through `ml-worker`: document chunks are queued automatically
+Set `MDSTORE_LITELLM_BASE_URL` to a trusted internal HTTP gateway including `/v1` to run query and document embeddings with `local/qwen3-embedding-0.6b` and rerank with `local/qwen3-reranker-0.6b`. The background indexer rebuilds incompatible sidecars. Keep the worker for audio jobs.
+
+By default search inference runs through `ml-worker`: document chunks are queued automatically
 at startup and after edits; query embeddings and reranking use the same pinned
 local recipes on an Apple Silicon Mac using native MLX. Linux workers provide
 audio recipes only. The ZeroEntropy hosted API integration has been removed. Its API-key

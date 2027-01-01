@@ -9,6 +9,7 @@ description = "Git-backed Markdown search and editing daemon"
 default = ["server"]
 server = [
     "dep:async-trait",
+    "dep:reqwest",
     "dep:axum",
     "dep:clap",
     "dep:fs2",
@@ -36,6 +37,7 @@ toml = "1.1"
 rumdl = { version = "=0.2.75", default-features = false }
 anyhow = "1.0"
 async-trait = { version = "0.1", optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["json"], optional = true }
 axum = { version = "0.8", optional = true }
 clap = { version = "4.5", features = ["derive"], optional = true }
 fs2 = { version = "0.4", optional = true }
