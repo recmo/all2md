@@ -7,6 +7,10 @@ including FaceTime's call bubble. Notifications, music and other application
 audio are included. Automatic recording stops five seconds after the triggering
 app releases its microphone. Manual recording continues until Stop.
 
+Automatic recording ignores `com.apple.MediaRemoteUIService` because it can
+report an active input stream during media playback. Other apps can still
+trigger recording while the service is active.
+
 Recordings live in `~/Documents/Meetings/YYYY/MM/`: one audio-only Matroska
 (`.mka`) archive and a version 3 JSON manifest. `speech2md` reads the microphone
 and system tracks independently.
