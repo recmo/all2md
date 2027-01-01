@@ -130,9 +130,9 @@ async fn raw_path(
 
 fn raw_document(store: &Store, path: &str, headers: &HeaderMap) -> Response {
     let state = store.read_state();
-    let result = if path.ends_with('/') {
+    let result = if let Some(directory) = state.directory_path(path) {
         state
-            .get_directory_source(path)
+            .get_directory_source(&directory)
             .map(|(revision, children)| (revision, Some(rooted_directory(children)), None))
     } else {
         state
@@ -326,7 +326,7 @@ fn tools() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "path": {
-                        "description": "Path or non-empty path array. Files: :LINE or :START-END (one-based, inclusive). Directories: / for root, trailing / for children, /** for all descendants, /**/ for descendant directories only.",
+                        "description": "Path or non-empty path array. Files: :LINE or :START-END (one-based, inclusive). Directories: / or . for root, optional trailing / for children, /** for all descendants, /**/ for descendant directories only.",
                         "oneOf": [
                             {"type": "string", "minLength": 1},
                             {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}}
@@ -545,13 +545,13 @@ fn read_page(state: &StoreState, path: &str) -> Result<String> {
     if path != "/" {
         strip_root_prefix(&mut path);
     }
-    if path.ends_with('/') {
+    if let Some(directory) = state.directory_path(&path) {
         if window.is_some() {
             bail!("line windows are only supported for files");
         }
         let children = match directories_only {
-            Some(only) => state.get_subtree(&path, only)?,
-            None => state.get_directory(&path)?,
+            Some(only) => state.get_subtree(&directory, only)?,
+            None => state.get_directory(&directory)?,
         };
         return Ok(rooted_directory(children));
     }
