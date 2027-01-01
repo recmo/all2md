@@ -6,12 +6,12 @@ import os
 import re
 import shutil
 
-from . import audio, text
+from . import audio
 from .client import digest, local_path
 
 LEVELS_RECIPE = "audio-levels-v1"
 SPEECH_RECIPE = "speech2md-v1"
-RECIPES = (SPEECH_RECIPE, audio.RECIPE, LEVELS_RECIPE, text.EMBED_RECIPE, text.RERANK_RECIPE)
+RECIPES = (SPEECH_RECIPE, audio.RECIPE, LEVELS_RECIPE)
 
 
 def json_output(path, value):
@@ -80,7 +80,7 @@ def _speech(assignment, root, source, inputs, outputs):
             temporary.replace(cached)
 
 
-def execute(assignment, root, *, scratch=None, inference=None):
+def execute(assignment, root, *, scratch=None):
     source, inputs, outputs = validate_assignment(assignment, root)
     job = assignment["job"]
     recipe = job["recipe"]
@@ -91,8 +91,6 @@ def execute(assignment, root, *, scratch=None, inference=None):
     if not isinstance(parameters, dict):
         raise ValueError("recipe requires an ml mapping selected by fields: [ml]")
     allowed = {
-        text.EMBED_RECIPE: {"texts", "input_type", "namespace"},
-        text.RERANK_RECIPE: {"texts", "query", "top_n"},
         audio.RECIPE: {"tracks", "denoise", "levels", "attenuation_db"},
         LEVELS_RECIPE: {"tracks", "denoise", "levels"},
     }[recipe]
@@ -100,14 +98,6 @@ def execute(assignment, root, *, scratch=None, inference=None):
         raise ValueError("unknown recipe parameters: " + ", ".join(sorted(set(parameters)-allowed)))
     provenance = {"recipe": recipe, "fingerprint": job["fingerprint"],
                   "source": job["source"], "source_revision": job["source_revision"]}
-    if recipe in {text.EMBED_RECIPE, text.RERANK_RECIPE}:
-        if len(outputs) != 1 or outputs[0].suffix != ".json":
-            raise ValueError("text recipes require exactly one JSON output")
-        run = inference or (text.embeddings if recipe == text.EMBED_RECIPE else text.rerank)
-        result = run(parameters)
-        result["provenance"] = provenance
-        json_output(outputs[0], result)
-        return
     tracks = parameters.get("tracks")
     if not isinstance(tracks, list) or not 1 <= len(tracks) <= 16:
         raise ValueError("tracks must contain 1..16 audio streams")
