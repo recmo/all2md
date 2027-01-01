@@ -23,7 +23,7 @@ use crate::{
     git::{self, PushState},
     hashline::{EditOperation, apply_operations, render},
     markdown::{Edge, Finding, ParsedPage, validate_corpus},
-    provider::{InputType, RetrievalProvider, WorkerProvider, validate_vectors},
+    provider::{InputType, RetrievalProvider, validate_vectors},
     search::{PageChunks, SearchIndex, SearchResponse, SearchResult},
     sidecar::{self, Sidecar},
 };
@@ -37,7 +37,7 @@ pub struct Store {
     root: PathBuf,
     changes: tokio::sync::watch::Sender<changes::Change>,
     state: RwLock<Arc<StoreState>>,
-    provider_factory: Option<fn(ProviderConfig, &Path) -> Arc<dyn RetrievalProvider>>,
+    provider_factory: Option<fn(&ProviderConfig) -> Arc<dyn RetrievalProvider>>,
     reindex_lock: tokio::sync::Mutex<()>,
     git_dir: PathBuf,
     reindex_notify: tokio::sync::Notify,
@@ -222,34 +222,7 @@ pub struct ReplicationStatus {
 }
 
 impl Store {
-    pub(crate) fn retrieval_queue(&self) -> crate::retrieval_jobs::Queue {
-        crate::retrieval_jobs::Queue::new(&self.git_dir)
-    }
-
-    pub(crate) fn with_retrieval<T>(
-        &self,
-        action: impl FnOnce(
-            &crate::retrieval_jobs::Queue,
-            &std::collections::HashSet<&str>,
-        ) -> Result<T>,
-    ) -> Result<T> {
-        let _guard = self.lock_repository()?;
-        self.refresh_external_commit()?;
-        let snapshot = self.state.read();
-        let texts = snapshot
-            .index
-            .chunks
-            .iter()
-            .map(|c| c.chunk.embedding_text.as_str())
-            .collect();
-        action(&self.retrieval_queue(), &texts)
-    }
-
-    pub(crate) fn notify_reindex(&self) {
-        self.reindex_notify.notify_one();
-    }
-
-    /// Opens a repository with its configured ML worker provider.
+    /// Opens a repository using LiteLLM for indexing and search.
     pub fn open(root: impl AsRef<Path>) -> Result<Arc<Self>> {
         let (root, git_dir) = Self::prepare_repository(root)?;
         Self::open_stable(&root, &git_dir, None)
@@ -305,12 +278,9 @@ impl Store {
                 let (provider, provider_factory) = if let Some(provider) = injected_provider {
                     (Arc::clone(provider), None)
                 } else {
-                    let factory: fn(ProviderConfig, &Path) -> Arc<dyn RetrievalProvider> =
-                        worker_provider;
-                    (
-                        worker_provider(config.provider.clone(), git_dir),
-                        Some(factory),
-                    )
+                    let factory: fn(&ProviderConfig) -> Arc<dyn RetrievalProvider> =
+                        retrieval_provider;
+                    (retrieval_provider(&config.provider), Some(factory))
                 };
                 let store = Self::open_inner(
                     root.to_path_buf(),
@@ -342,7 +312,7 @@ impl Store {
         config: Config,
         provider: Arc<dyn RetrievalProvider>,
         git_dir: PathBuf,
-        provider_factory: Option<fn(ProviderConfig, &Path) -> Arc<dyn RetrievalProvider>>,
+        provider_factory: Option<fn(&ProviderConfig) -> Arc<dyn RetrievalProvider>>,
     ) -> Result<Arc<Self>> {
         let snapshot = load_snapshot(&root, head, config, provider, 0)?;
         let blocked = read_blocked(&git_dir)?;
@@ -391,6 +361,15 @@ impl Store {
 
     /// Searches one published snapshot and returns anchored source excerpts.
     pub async fn search(&self, query: &str, variants: &[String]) -> Result<SearchResponse> {
+        self.search_with_rerank(query, variants, true).await
+    }
+
+    pub(crate) async fn search_with_rerank(
+        &self,
+        query: &str,
+        variants: &[String],
+        rerank: bool,
+    ) -> Result<SearchResponse> {
         if query.trim().is_empty() {
             bail!("query must be non-empty");
         }
@@ -402,6 +381,7 @@ impl Store {
                 snapshot.provider.as_ref(),
                 query,
                 variants,
+                rerank,
             )
             .await?;
         let results = response
@@ -667,7 +647,7 @@ impl Store {
             let factory = self
                 .provider_factory
                 .context("provider changes require a daemon with a configurable provider")?;
-            factory(config.provider.clone(), &self.git_dir)
+            factory(&config.provider)
         } else {
             current.provider.clone()
         };
@@ -799,11 +779,7 @@ impl Store {
         tokio::spawn(async move {
             let result = store.reindex_all(force).await;
             if let Err(error) = &result {
-                if error.is::<crate::provider::PendingEmbeddings>() {
-                    tracing::debug!("document embeddings pending");
-                } else {
-                    tracing::error!(%error, "reindex failed");
-                }
+                tracing::error!(%error, "reindex failed");
             }
             result
         })
@@ -813,10 +789,6 @@ impl Store {
 
     async fn reindex_all(&self, force: bool) -> Result<()> {
         let _guard = self.reindex_lock.lock().await;
-        if force && self.provider_factory.is_some() {
-            let queue = self.retrieval_queue();
-            blocking(move || queue.clear_documents()).await?;
-        }
         let snapshot = self.state.read().clone();
         let generation = snapshot.generation;
         let root = self.root.clone();
@@ -824,7 +796,6 @@ impl Store {
         if self.state.read().generation != generation {
             return Ok(());
         }
-        let mut incomplete = false;
         let mut failure = None;
         for action in context.actions {
             match action {
@@ -861,9 +832,7 @@ impl Store {
                             }) {
                             Ok(batch) => vectors.extend(batch.into_iter().map(Some)),
                             Err(error) => {
-                                if !error.is::<crate::provider::PendingEmbeddings>()
-                                    && failure.is_none()
-                                {
+                                if failure.is_none() {
                                     failure = Some(error.context(format!("embed document {path}")));
                                 }
                                 vectors.push(None);
@@ -878,7 +847,6 @@ impl Store {
                         return Ok(());
                     }
                     if pending {
-                        incomplete = true;
                         context
                             .ready
                             .insert(path, chunks.into_iter().zip(vectors).collect());
@@ -926,9 +894,6 @@ impl Store {
         }
         if let Some(error) = failure {
             return Err(error);
-        }
-        if incomplete {
-            return Err(crate::provider::PendingEmbeddings.into());
         }
         Ok(())
     }
@@ -1091,7 +1056,7 @@ impl Store {
                 let reason = "external commit changes provider configuration; restart required";
                 bail!(reason);
             };
-            factory(config.provider.clone(), &self.git_dir)
+            factory(&config.provider)
         } else {
             current_state.provider.clone()
         };
@@ -1526,8 +1491,13 @@ fn embedding_context(config: &Config, page: &ParsedPage) -> Vec<String> {
         .collect()
 }
 
-fn worker_provider(config: ProviderConfig, git_dir: &Path) -> Arc<dyn RetrievalProvider> {
-    Arc::new(WorkerProvider::new(config, git_dir))
+fn retrieval_provider(config: &ProviderConfig) -> Arc<dyn RetrievalProvider> {
+    let base = std::env::var("MDSTORE_LITELLM_BASE_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:4000/v1".to_owned());
+    Arc::new(crate::provider::litellm::LiteLlm::new(
+        base,
+        config.request_timeout_seconds,
+    ))
 }
 
 fn read_blocked(git_dir: &Path) -> Result<Option<WriteBlock>> {

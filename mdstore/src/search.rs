@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -19,7 +19,6 @@ pub(crate) struct SearchIndex {
     /// Indexed chunks in deterministic repository order.
     pub chunks: Vec<IndexedChunk>,
     document_frequency: HashMap<String, usize>,
-    average_length: f64,
     graph: HashMap<String, BTreeSet<String>>,
     first_chunk: HashMap<String, usize>,
 }
@@ -31,10 +30,11 @@ pub(crate) struct IndexedChunk {
     pub path: String,
     /// Source excerpt and embedding context.
     pub chunk: Chunk,
-    /// Combined text used by exact retrieval.
+    title: Arc<str>,
+    /// Lowercase text for case-insensitive phrase matching.
     pub search_text: String,
-    /// Exact-search term frequencies.
-    pub terms: HashMap<String, usize>,
+    /// BM25F term frequencies after field weighting and length normalization.
+    terms: HashMap<String, f64>,
     /// Valid sidecar vector, when available.
     pub vector: Option<Vec<f32>>,
 }
@@ -84,6 +84,9 @@ impl SearchIndex {
         page_chunks: PageChunks,
     ) -> Self {
         let mut chunks = Vec::new();
+        let mut frequencies = Vec::new();
+        let mut totals = [0_usize; 5];
+        let mut populated = [0_usize; 5];
         let mut first_chunk = HashMap::new();
         let mut page_chunks: Vec<_> = page_chunks.into_iter().collect();
         page_chunks.sort_by(|left, right| left.0.cmp(&right.0));
@@ -98,37 +101,71 @@ impl SearchIndex {
                     .then_with(|| left.0.end_line.cmp(&right.0.end_line))
                     .then_with(|| left.0.text.cmp(&right.0.text))
             });
-            let metadata = page.metadata.clone();
+            let mut metadata = page.metadata.clone();
+            let title = metadata
+                .as_object_mut()
+                .and_then(|fields| fields.remove("title"));
+            let title = title
+                .as_ref()
+                .and_then(|value| value.as_str())
+                .unwrap_or("");
+            let folded_title: Arc<str> = title.to_lowercase().into();
+            let metadata = metadata.to_string();
             for (chunk, vector) in values {
-                let heading = chunk.heading.join(" ");
-                let text = &chunk.text;
-                let search_text = format!("{path} {metadata} {heading} {text}");
-                let terms = term_counts(&search_text);
+                // A missing title falls back to the path or H1 in the parser.
+                let mut headings = chunk.heading.as_slice();
+                if headings.first().is_some_and(|h| h == title) {
+                    headings = &headings[1..];
+                }
+                let heading = headings.join(" ");
+                let fields = [
+                    if title == path { "" } else { title },
+                    &path,
+                    &heading,
+                    &metadata,
+                    &chunk.text,
+                ];
+                let mut terms = HashMap::new();
+                let mut lengths = [0; 5];
+                for (i, field) in fields.iter().enumerate() {
+                    for term in tokenize(field) {
+                        terms.entry(term).or_insert([0_u32; 5])[i] += 1;
+                        lengths[i] += 1;
+                    }
+                    totals[i] += lengths[i];
+                    populated[i] += usize::from(lengths[i] > 0);
+                }
+                frequencies.push((lengths, terms));
+                let search_text = fields.join("\n").to_lowercase();
                 first_chunk.entry(path.clone()).or_insert(chunks.len());
                 chunks.push(IndexedChunk {
                     path: path.clone(),
                     chunk,
+                    title: Arc::clone(&folded_title),
                     search_text,
-                    terms,
+                    terms: HashMap::new(),
                     vector,
                 });
             }
         }
         let mut document_frequency = HashMap::new();
-        for chunk in &chunks {
-            for term in chunk.terms.keys() {
+        // BM25F weights in field order: title, path, heading, metadata, body.
+        let weights = [4.0, 2.5, 3.0, 1.5, 1.0];
+        for (chunk, (lengths, terms)) in chunks.iter_mut().zip(frequencies) {
+            let normalized: [f64; 5] = std::array::from_fn(|i| {
+                let relative = lengths[i] as f64 * populated[i] as f64 / totals[i].max(1) as f64;
+                weights[i] / 0.75_f64.mul_add(relative, 0.25)
+            });
+            for (term, counts) in terms {
                 *document_frequency.entry(term.clone()).or_insert(0) += 1;
+                let frequency = counts
+                    .into_iter()
+                    .zip(normalized)
+                    .map(|(hits, weight)| weight * f64::from(hits))
+                    .sum();
+                chunk.terms.insert(term, frequency);
             }
         }
-        let average_length = if chunks.is_empty() {
-            0.0
-        } else {
-            chunks
-                .iter()
-                .map(|chunk| chunk.terms.values().sum::<usize>())
-                .sum::<usize>() as f64
-                / chunks.len() as f64
-        };
         let mut graph: HashMap<String, BTreeSet<String>> = HashMap::new();
         for edge in edges {
             graph
@@ -143,21 +180,20 @@ impl SearchIndex {
         Self {
             chunks,
             document_frequency,
-            average_length,
             graph,
             first_chunk,
         }
     }
 
-    /// Runs exact and vector retrieval, graph expansion, fusion, and reranking.
+    /// Fuses lexical, vector and graph matches, optionally reranks, then selects diverse excerpts.
     pub(crate) async fn search(
         self: &Arc<Self>,
         config: &Config,
         provider: &dyn RetrievalProvider,
         query: &str,
         variants: &[String],
+        rerank: bool,
     ) -> anyhow::Result<RankedSearchResponse> {
-        let start = Instant::now();
         let formulations: Vec<String> = std::iter::once(query.to_owned())
             .chain(
                 variants
@@ -169,11 +205,11 @@ impl SearchIndex {
         let exact_index = Arc::clone(self);
         let exact_config = config.clone();
         let exact_formulations = formulations.clone();
-        let mut scores = retrieval_task(move || {
+        let exact = retrieval_task(move || {
             let mut scores: HashMap<usize, f64> = HashMap::new();
             for formulation in &exact_formulations {
                 for (rank, (index, _)) in exact_index
-                    .bm25(formulation)
+                    .bm25f(formulation)
                     .into_iter()
                     .take(exact_config.search.candidates)
                     .enumerate()
@@ -183,11 +219,16 @@ impl SearchIndex {
                 }
             }
             scores
-        })
-        .await?;
-        let embed = Instant::now();
+        });
+        let embed = async {
+            let start = Instant::now();
+            let result = provider.embed(InputType::Query, &formulations).await;
+            (result, start.elapsed().as_millis() as u64)
+        };
+        let (scores, (embeddings, embed_ms)) = tokio::join!(exact, embed);
+        let mut scores = scores?;
         let mut degraded = Vec::new();
-        let query_vectors = match provider.embed(InputType::Query, &formulations).await {
+        let query_vectors = match embeddings {
             Ok(query_vectors) => {
                 match validate_vectors(&query_vectors, formulations.len(), provider.dimensions()) {
                     Ok(()) => Some(query_vectors),
@@ -202,10 +243,9 @@ impl SearchIndex {
                 None
             }
         };
-        let retrieval = Instant::now();
         let vector_index = Arc::clone(self);
         let vector_config = config.clone();
-        let (mut ranked, documents) = retrieval_task(move || {
+        let mut ranked = retrieval_task(move || {
             if let Some(query_vectors) = query_vectors {
                 for vector in &query_vectors {
                     for (rank, (index, _)) in vector_index
@@ -226,95 +266,140 @@ impl SearchIndex {
                     .then_with(|| vector_index.chunk_order(a.0, b.0))
             });
             ranked.truncate(vector_config.search.candidates);
-            let documents: Vec<String> = ranked
-                .iter()
-                .map(|(index, _)| vector_index.chunks[*index].chunk.text.clone())
-                .collect();
-            (ranked, documents)
+            ranked
         })
         .await?;
-        let rerank = Instant::now();
-        let mut rerank_scores = HashMap::new();
-        match provider
-            .rerank(query, &documents, config.search.limit)
-            .await
-        {
-            Ok(results) => {
-                match validate_rerank_results(&results, documents.len(), config.search.limit) {
-                    Ok(()) => {
-                        for result in results {
-                            let chunk_index = ranked[result.index].0;
-                            rerank_scores.insert(chunk_index, result.relevance_score);
-                        }
-                        ranked.sort_by(|a, b| {
-                            rerank_scores
-                                .get(&b.0)
-                                .copied()
-                                .unwrap_or(f64::NEG_INFINITY)
-                                .total_cmp(
-                                    &rerank_scores
-                                        .get(&a.0)
-                                        .copied()
-                                        .unwrap_or(f64::NEG_INFINITY),
-                                )
-                                .then_with(|| b.1.total_cmp(&a.1))
-                                .then_with(|| self.chunk_order(a.0, b.0))
-                        });
+        let mut rerank_ms = None;
+        if rerank && !ranked.is_empty() {
+            let documents: Vec<_> = ranked
+                .iter()
+                .map(|(index, _)| self.chunks[*index].chunk.text.clone())
+                .collect();
+            // Request every score so diversity selection can promote passages
+            // beyond the first page without mixing Qwen and fusion scores.
+            let start = Instant::now();
+            let results = provider
+                .rerank(query, &documents, documents.len())
+                .await
+                .and_then(|results| {
+                    validate_rerank_results(&results, documents.len(), documents.len())?;
+                    Ok(results)
+                });
+            rerank_ms = Some(start.elapsed().as_millis() as u64);
+            match results {
+                Ok(results) => {
+                    for result in results {
+                        ranked[result.index].1 = result.relevance_score;
                     }
-                    Err(error) => degraded.push(format!("rerank: {error}")),
+                    // Preserve fusion order for equal scores.
+                    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
                 }
+                Err(error) => degraded.push(format!("rerank: {error}")),
             }
-            Err(error) => degraded.push(format!("rerank: {error}")),
         }
-        ranked.truncate(config.search.limit);
-        let results = ranked
-            .into_iter()
-            .map(|(index, _)| {
-                let chunk = &self.chunks[index];
-                RankedSearchResult {
-                    path: chunk.path.clone(),
-                    start_line: chunk.chunk.start_line,
-                    end_line: chunk.chunk.end_line,
-                }
-            })
-            .collect();
-        let end = Instant::now();
         tracing::info!(
-            total_ms = (end - start).as_millis(),
-            lexical_ms = (embed - start).as_millis(),
-            embed_ms = (retrieval - embed).as_millis(),
-            retrieval_ms = (rerank - retrieval).as_millis(),
-            rerank_ms = (end - rerank).as_millis(),
+            embed_ms,
+            rerank_ms,
             formulations = formulations.len(),
-            candidates = documents.len(),
-            degraded = degraded.len(),
-            "ranked search"
+            candidates = ranked.len(),
+            "search provider timings"
         );
+        let index = Arc::clone(self);
+        let limit = config.search.limit;
+        let results = retrieval_task(move || index.diverse_results(&ranked, limit)).await?;
         Ok(RankedSearchResponse { results, degraded })
     }
 
-    fn bm25(&self, query: &str) -> Vec<(usize, f64)> {
-        let query_terms: HashSet<String> = tokenize(query).into_iter().collect();
+    fn diverse_results(&self, ranked: &[(usize, f64)], limit: usize) -> Vec<RankedSearchResult> {
+        struct Candidate {
+            rank: usize,
+            result: RankedSearchResult,
+            redundancy: f64,
+        }
+        // Chunk indices follow path and source order. Split fragments can
+        // cover the same lines; represent each union by its strongest match.
+        let mut order: Vec<_> = (0..ranked.len()).collect();
+        order.sort_unstable_by_key(|&rank| ranked[rank].0);
+        let mut candidates: Vec<Candidate> = Vec::new();
+        for rank in order {
+            let item = &self.chunks[ranked[rank].0];
+            if let Some(previous) = candidates.last_mut()
+                && previous.result.path == item.path
+                && item.chunk.start_line <= previous.result.end_line
+            {
+                previous.result.end_line = previous.result.end_line.max(item.chunk.end_line);
+                previous.rank = previous.rank.min(rank);
+                continue;
+            }
+            candidates.push(Candidate {
+                rank,
+                result: RankedSearchResult {
+                    path: item.path.clone(),
+                    start_line: item.chunk.start_line,
+                    end_line: item.chunk.end_line,
+                },
+                redundancy: 0.0,
+            });
+        }
+        // Maximal marginal relevance. Keep the first hit and penalize
+        // similarity to the most redundant prior hit, without a page quota.
+        let mut results = Vec::new();
+        let penalty = ranked.first().map_or(0.0, |(_, score)| 0.25 * score.abs());
+        for _ in 0..limit.min(candidates.len()) {
+            let score = |c: &Candidate| penalty.mul_add(-c.redundancy, ranked[c.rank].1);
+            let best = candidates
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| {
+                    score(a)
+                        .total_cmp(&score(b))
+                        .then_with(|| b.rank.cmp(&a.rank))
+                })
+                .unwrap()
+                .0;
+            let chosen = candidates.swap_remove(best);
+            let selected = &self.chunks[ranked[chosen.rank].0];
+            results.push(chosen.result);
+            if results.len() == limit {
+                break;
+            }
+            for candidate in &mut candidates {
+                let other = &self.chunks[ranked[candidate.rank].0];
+                // Squaring positive cosine concentrates the penalty on near duplicates.
+                let similarity = match (&selected.vector, &other.vector) {
+                    _ if selected.chunk.text == other.chunk.text => 1.0,
+                    (Some(a), Some(b)) => cosine(a, b).max(0.0).powi(2),
+                    _ => 0.0,
+                };
+                let redundancy = if selected.path == other.path {
+                    (1.0 + similarity) / 2.0
+                } else {
+                    similarity
+                };
+                candidate.redundancy = candidate.redundancy.max(redundancy);
+            }
+        }
+        results
+    }
+
+    fn bm25f(&self, query: &str) -> Vec<(usize, f64)> {
+        let query_terms: BTreeSet<String> = tokenize(query).into_iter().collect();
+        let phrase = query.to_lowercase();
         let count = self.chunks.len() as f64;
         let mut output = Vec::new();
         for (index, chunk) in self.chunks.iter().enumerate() {
-            let length = chunk.terms.values().sum::<usize>() as f64;
             let mut score = 0.0;
             for term in &query_terms {
-                let frequency = chunk.terms.get(term).copied().unwrap_or(0) as f64;
-                if frequency == 0.0 {
+                let Some(&frequency) = chunk.terms.get(term) else {
                     continue;
-                }
-                let frequency_docs = self.document_frequency.get(term).copied().unwrap_or(0) as f64;
-                let idf = ((count - frequency_docs + 0.5) / (frequency_docs + 0.5)).ln_1p();
-                let denominator = 1.2_f64.mul_add(
-                    1.0 - 0.75 + 0.75 * length / self.average_length.max(1.0),
-                    frequency,
-                );
-                score += idf * frequency * 2.2 / denominator;
+                };
+                let df = self.document_frequency[term] as f64;
+                let idf = ((count - df + 0.5) / (df + 0.5)).ln_1p();
+                score += idf * frequency * 2.2 / (frequency + 1.2);
             }
-            let lowered = chunk.search_text.to_lowercase();
-            if lowered.contains(&query.to_lowercase()) {
+            if chunk.title.as_ref() == phrase {
+                score += 4.0;
+            } else if chunk.search_text.contains(&phrase) {
                 score += 2.0;
             }
             if score > 0.0 {
@@ -386,14 +471,6 @@ async fn retrieval_task<T: Send + 'static>(
     tokio::task::spawn_blocking(operation)
         .await
         .context("retrieval task failed")
-}
-
-fn term_counts(text: &str) -> HashMap<String, usize> {
-    let mut output = HashMap::new();
-    for term in tokenize(text) {
-        *output.entry(term).or_insert(0) += 1;
-    }
-    output
 }
 
 fn tokenize(text: &str) -> Vec<String> {

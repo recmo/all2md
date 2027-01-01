@@ -268,12 +268,10 @@ name = "ml-worker"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
-    { name = "mlx-lm", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "pyyaml" },
     { name = "speech2md", marker = "sys_platform == 'darwin'" },
-    { name = "transformers", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'" },
 ]
 
 [package.optional-dependencies]
@@ -283,12 +281,10 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "mlx-lm", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", specifier = "==0.32.2" },
     { name = "numpy", specifier = ">=2,<3" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.4,<10" },
     { name = "pyyaml", specifier = ">=6,<7" },
     { name = "speech2md", marker = "sys_platform == 'darwin'", directory = "../speech2md" },
-    { name = "transformers", marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", specifier = "==5.12.1" },
 ]
 provides-extras = ["dev"]
 

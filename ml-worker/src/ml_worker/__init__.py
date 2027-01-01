@@ -1,1 +1,1 @@
-"""Local, leased audio and retrieval jobs for mdstore."""
+"""Local, leased audio jobs for mdstore."""

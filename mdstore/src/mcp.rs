@@ -307,12 +307,13 @@ fn tools() -> Vec<Value> {
     vec![
         json!({
             "name": "search",
-            "description": "Search documents; variants optionally add query formulations. Returns snapshot commit, ranked /path:start-end excerpts with edit-ready anchors, and degraded retrieval warnings.",
+            "description": "Search documents by keyword, vector similarity and links. Optional variants add query formulations. Set rerank to true for a slower second pass over the top candidates. Returns snapshot commit, ranked /path:start-end excerpts with edit-ready anchors, and degraded retrieval warnings.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "minLength": 1},
-                    "variants": {"type": "array", "items": {"type": "string"}}
+                    "variants": {"type": "array", "items": {"type": "string"}},
+                    "rerank": {"type": "boolean", "default": false}
                 },
                 "required": ["query"],
                 "additionalProperties": false
@@ -488,6 +489,8 @@ struct SearchArguments {
     query: String,
     #[serde(default)]
     variants: Vec<String>,
+    #[serde(default)]
+    rerank: bool,
 }
 
 #[derive(Deserialize)]
@@ -615,10 +618,22 @@ async fn call_tool(id: Value, store: &Arc<Store>, params: Value) -> Response {
     let plain_page = params.name == "read";
     let result = match params.name.as_str() {
         "search" => match serde_json::from_value::<SearchArguments>(params.arguments) {
-            Ok(arguments) => store
-                .search(&arguments.query, &arguments.variants)
-                .await
-                .and_then(|response| serde_json::to_value(response).map_err(Into::into)),
+            Ok(arguments) => {
+                let start = std::time::Instant::now();
+                let rerank = arguments.rerank;
+                tracing::info!(rerank, "search started");
+                let response = store
+                    .search_with_rerank(&arguments.query, &arguments.variants, rerank)
+                    .await;
+                tracing::info!(
+                    rerank,
+                    elapsed_ms = start.elapsed().as_millis() as u64,
+                    success = response.is_ok(),
+                    degraded = response.as_ref().is_ok_and(|r| !r.degraded.is_empty()),
+                    "search finished"
+                );
+                response.and_then(|response| serde_json::to_value(response).map_err(Into::into))
+            }
             Err(error) => Err(error.into()),
         },
         "read" => match serde_json::from_value::<GetArguments>(params.arguments) {

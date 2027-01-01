@@ -638,7 +638,7 @@ impl Store {
         self.refresh_external_commit()?;
         let (manifest, jobs) = self.reconcile_jobs()?;
         self.save_jobs(&jobs)?;
-        let mut jobs: Vec<_> = jobs
+        let jobs: Vec<_> = jobs
             .into_values()
             .map(|mut j| {
                 j.attempt = None;
@@ -648,19 +648,6 @@ impl Store {
                 Job::new(j, definition, published)
             })
             .collect();
-        let snapshot = self.state.read();
-        let texts = snapshot
-            .index
-            .chunks
-            .iter()
-            .map(|c| c.chunk.embedding_text.as_str())
-            .collect();
-        let (retrieval, changed) = self.retrieval_queue().summaries(&texts)?;
-        jobs.extend(retrieval);
-        if changed {
-            self.changes
-                .send_modify(|change| change.jobs = change.jobs.wrapping_add(1));
-        }
         Ok(jobs)
     }
 

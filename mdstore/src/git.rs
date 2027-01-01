@@ -692,8 +692,16 @@ pub(crate) fn sync_target(root: &Path, config: &Config) -> Result<SyncTarget> {
 
 fn network_output(command: &mut Command, timeout: u64) -> Result<Output> {
     command.env("GIT_TERMINAL_PROMPT", "0");
-    output_with_timeout(command, Duration::from_secs(timeout))?
-        .context("Git synchronization timed out")
+    output_with_timeout(command, Duration::from_secs(timeout))?.with_context(|| {
+        // Only report the Git verb. Arguments can include a private remote.
+        let operation = command
+            .get_args()
+            .next()
+            .unwrap_or_default()
+            .to_string_lossy();
+        tracing::warn!(%operation, timeout_seconds = timeout, "Git synchronization timed out");
+        format!("Git synchronization timed out during {operation} after {timeout}s")
+    })
 }
 
 /// Fetches a remote candidate without changing the live branch or checkout.
