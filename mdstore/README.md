@@ -15,7 +15,12 @@ vectors in ignored `.mdstore` sidecars. It rebuilds incompatible sidecars and re
 failed pages. Text beyond the first 2048 tokens of each input is truncated.
 Only queries receive the retrieval instruction.
 
-Search uses `local/qwen3-reranker-0.6b` to score candidate passages. Each request
+MCP `search` combines keyword matches, vector similarity and links. Set
+`"rerank": true` to additionally score the fused candidates with
+`local/qwen3-reranker-0.6b`. This slower pass can change which excerpts appear
+in the results. The Rust `Store::search` method retains its reranking behavior.
+
+Each provider request
 contains up to 128 inputs and has its own `provider.request_timeout_seconds`
 timeout (default 30 seconds). Search reports degraded results if inference fails.
 

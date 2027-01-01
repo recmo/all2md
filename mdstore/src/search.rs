@@ -30,7 +30,7 @@ pub(crate) struct IndexedChunk {
     pub path: String,
     /// Source excerpt and embedding context.
     pub chunk: Chunk,
-    /// Combined text used by exact retrieval.
+    /// Lowercase text for case-insensitive phrase matching.
     pub search_text: String,
     /// Exact-search term frequencies.
     pub terms: HashMap<String, usize>,
@@ -107,7 +107,7 @@ impl SearchIndex {
                 chunks.push(IndexedChunk {
                     path: path.clone(),
                     chunk,
-                    search_text,
+                    search_text: search_text.to_lowercase(),
                     terms,
                     vector,
                 });
@@ -155,6 +155,7 @@ impl SearchIndex {
         provider: &dyn RetrievalProvider,
         query: &str,
         variants: &[String],
+        rerank: bool,
     ) -> anyhow::Result<RankedSearchResponse> {
         let formulations: Vec<String> = std::iter::once(query.to_owned())
             .chain(
@@ -167,7 +168,7 @@ impl SearchIndex {
         let exact_index = Arc::clone(self);
         let exact_config = config.clone();
         let exact_formulations = formulations.clone();
-        let mut scores = retrieval_task(move || {
+        let exact = retrieval_task(move || {
             let mut scores: HashMap<usize, f64> = HashMap::new();
             for formulation in &exact_formulations {
                 for (rank, (index, _)) in exact_index
@@ -181,10 +182,12 @@ impl SearchIndex {
                 }
             }
             scores
-        })
-        .await?;
+        });
+        let (scores, embeddings) =
+            tokio::join!(exact, provider.embed(InputType::Query, &formulations));
+        let mut scores = scores?;
         let mut degraded = Vec::new();
-        let query_vectors = match provider.embed(InputType::Query, &formulations).await {
+        let query_vectors = match embeddings {
             Ok(query_vectors) => {
                 match validate_vectors(&query_vectors, formulations.len(), provider.dimensions()) {
                     Ok(()) => Some(query_vectors),
@@ -201,7 +204,7 @@ impl SearchIndex {
         };
         let vector_index = Arc::clone(self);
         let vector_config = config.clone();
-        let (mut ranked, documents) = retrieval_task(move || {
+        let mut ranked = retrieval_task(move || {
             if let Some(query_vectors) = query_vectors {
                 for vector in &query_vectors {
                     for (rank, (index, _)) in vector_index
@@ -222,44 +225,35 @@ impl SearchIndex {
                     .then_with(|| vector_index.chunk_order(a.0, b.0))
             });
             ranked.truncate(vector_config.search.candidates);
-            let documents: Vec<String> = ranked
-                .iter()
-                .map(|(index, _)| vector_index.chunks[*index].chunk.text.clone())
-                .collect();
-            (ranked, documents)
+            ranked
         })
         .await?;
-        let mut rerank_scores = HashMap::new();
-        match provider
-            .rerank(query, &documents, config.search.limit)
-            .await
-        {
-            Ok(results) => {
-                match validate_rerank_results(&results, documents.len(), config.search.limit) {
-                    Ok(()) => {
-                        for result in results {
-                            let chunk_index = ranked[result.index].0;
-                            rerank_scores.insert(chunk_index, result.relevance_score);
-                        }
-                        ranked.sort_by(|a, b| {
-                            rerank_scores
-                                .get(&b.0)
-                                .copied()
-                                .unwrap_or(f64::NEG_INFINITY)
-                                .total_cmp(
-                                    &rerank_scores
-                                        .get(&a.0)
-                                        .copied()
-                                        .unwrap_or(f64::NEG_INFINITY),
-                                )
-                                .then_with(|| b.1.total_cmp(&a.1))
-                                .then_with(|| self.chunk_order(a.0, b.0))
-                        });
+        if rerank && !ranked.is_empty() {
+            let documents: Vec<_> = ranked
+                .iter()
+                .map(|(index, _)| self.chunks[*index].chunk.text.clone())
+                .collect();
+            let limit = config.search.limit;
+            let results = provider
+                .rerank(query, &documents, limit)
+                .await
+                .and_then(|results| {
+                    validate_rerank_results(&results, documents.len(), limit)?;
+                    Ok(results)
+                });
+            match results {
+                Ok(results) => {
+                    let mut scores = HashMap::new();
+                    for result in results {
+                        scores.insert(ranked[result.index].0, result.relevance_score);
                     }
-                    Err(error) => degraded.push(format!("rerank: {error}")),
+                    // Stable sort preserves fusion order for equal scores.
+                    let score =
+                        |index: &usize| scores.get(index).copied().unwrap_or(f64::NEG_INFINITY);
+                    ranked.sort_by(|a, b| score(&b.0).total_cmp(&score(&a.0)));
                 }
+                Err(error) => degraded.push(format!("rerank: {error}")),
             }
-            Err(error) => degraded.push(format!("rerank: {error}")),
         }
         ranked.truncate(config.search.limit);
         let results = ranked
@@ -278,6 +272,7 @@ impl SearchIndex {
 
     fn bm25(&self, query: &str) -> Vec<(usize, f64)> {
         let query_terms: HashSet<String> = tokenize(query).into_iter().collect();
+        let phrase = query.to_lowercase();
         let count = self.chunks.len() as f64;
         let mut output = Vec::new();
         for (index, chunk) in self.chunks.iter().enumerate() {
@@ -296,8 +291,7 @@ impl SearchIndex {
                 );
                 score += idf * frequency * 2.2 / denominator;
             }
-            let lowered = chunk.search_text.to_lowercase();
-            if lowered.contains(&query.to_lowercase()) {
+            if chunk.search_text.contains(&phrase) {
                 score += 2.0;
             }
             if score > 0.0 {

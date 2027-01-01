@@ -361,6 +361,15 @@ impl Store {
 
     /// Searches one published snapshot and returns anchored source excerpts.
     pub async fn search(&self, query: &str, variants: &[String]) -> Result<SearchResponse> {
+        self.search_with_rerank(query, variants, true).await
+    }
+
+    pub(crate) async fn search_with_rerank(
+        &self,
+        query: &str,
+        variants: &[String],
+        rerank: bool,
+    ) -> Result<SearchResponse> {
         if query.trim().is_empty() {
             bail!("query must be non-empty");
         }
@@ -372,6 +381,7 @@ impl Store {
                 snapshot.provider.as_ref(),
                 query,
                 variants,
+                rerank,
             )
             .await?;
         let results = response

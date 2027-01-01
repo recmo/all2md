@@ -150,6 +150,7 @@ mod tests {
 
     #[tokio::test]
     async fn index_reopen_and_search_without_a_worker() -> Result<()> {
+        let (sent, calls) = tokio::sync::mpsc::unbounded_channel();
         let app = Router::new()
             .route(
                 "/v1/embeddings",
@@ -162,11 +163,14 @@ mod tests {
             )
             .route(
                 "/v1/rerank",
-                post(|Json(body): Json<Value>| async move {
-                    assert_eq!(body["model"], RERANKER);
-                    assert_eq!(body["query"], "Paris");
-                    assert!(body["documents"][0].as_str().unwrap().contains("France"));
-                    Json(json!({"results":[{"index":0,"relevance_score":0.9}]}))
+                post(move |Json(body): Json<Value>| {
+                    sent.send(()).unwrap();
+                    async move {
+                        assert_eq!(body["model"], RERANKER);
+                        assert_eq!(body["query"], "Paris");
+                        assert!(body["documents"][0].as_str().unwrap().contains("France"));
+                        Json(json!({"results":[{"index":0,"relevance_score":0.9}]}))
+                    }
                 }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -191,10 +195,31 @@ mod tests {
         drop(store);
         let store = open()?;
         assert_eq!(store.status()?.vectors_ready, 1);
-        let response = store.search("Paris", &[]).await?;
-        assert!(response.degraded.is_empty(), "{:?}", response.degraded);
-        assert_eq!(response.results.len(), 1);
         assert!(store.jobs()?.is_empty());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/mcp", listener.local_addr()?);
+        let server = tokio::spawn(crate::serve_listener(listener, store));
+        for arguments in [
+            json!({"query":"Paris"}),
+            json!({"query":"Paris","rerank":true}),
+        ] {
+            let response: Value = reqwest::Client::new()
+                .post(&url)
+                .json(&json!({
+                    "jsonrpc":"2.0", "id":1, "method":"tools/call",
+                    "params":{"name":"search","arguments":arguments}
+                }))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let result = &response["result"]["structuredContent"];
+            assert_eq!(result["degraded"], json!([]));
+            assert_eq!(result["results"].as_array().unwrap().len(), 1);
+            assert_eq!(calls.len(), usize::from(arguments["rerank"] == true));
+        }
+        server.abort();
         gateway.abort();
         Ok(())
     }
