@@ -15,13 +15,19 @@ vectors in ignored `.mdstore` sidecars. It rebuilds incompatible sidecars and re
 failed pages. Text beyond the first 2048 tokens of each input is truncated.
 Only queries receive the retrieval instruction.
 
-MCP `search` combines keyword matches, vector similarity and links. Set
+MCP `search` combines BM25F keyword matches, vector similarity and links.
+Titles, headings, paths, metadata and body text are normalized separately, with
+the strongest weight on titles. Set
 `"rerank": true` to additionally score the fused candidates with
 `local/qwen3-reranker-0.6b`. This slower pass can change which excerpts appear
 in the results. The Rust `Store::search` method retains its reranking behavior.
 
-Each provider request
-contains up to 128 inputs and has its own `provider.request_timeout_seconds`
+Both modes merge overlapping source lines and use maximal marginal relevance
+to favor distinct passages. The strongest match stays first. Similar passages
+and repeated hits from one page receive a penalty without a hard page limit.
+
+Each provider request contains up to 128 inputs and has its own
+`provider.request_timeout_seconds`
 timeout (default 30 seconds). Search reports degraded results if inference fails.
 
 ## Audio workers and file resources
