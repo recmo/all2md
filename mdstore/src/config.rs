@@ -104,15 +104,12 @@ impl Config {
         }
         let _ = self.document_globs()?;
         for (id, definition) in &self.derivations {
-            if id.starts_with("retrieval-")
-                || id.is_empty()
+            if id.is_empty()
                 || definition.recipe.is_empty()
                 || definition.fields.is_empty()
                 || definition.outputs.is_empty()
             {
-                bail!(
-                    "derivations require nonempty name, recipe, fields and outputs; names beginning retrieval- are reserved"
-                );
+                bail!("derivations require nonempty name, recipe, fields and outputs");
             }
             validate_repo_path(&definition.source)?;
             let mut outputs = std::collections::BTreeSet::new();
@@ -139,7 +136,7 @@ impl Config {
             bail!("chunking limits must be greater than zero");
         }
         if self.chunking.max_chars > 32768 {
-            bail!("chunking.max_chars must be at most 32768 for the local embedding recipe");
+            bail!("chunking.max_chars must be at most 32768");
         }
         if self.chunking.overlap_percent >= 100 {
             bail!("chunking.overlap_percent must be less than 100");
@@ -154,7 +151,7 @@ impl Config {
             bail!("search.graph_weight must be finite and non-negative");
         }
         if self.search.candidates > 256 {
-            bail!("search.candidates must be at most 256 for the local reranking recipe");
+            bail!("search.candidates must be at most 256");
         }
         if self.provider.request_timeout_seconds == 0 {
             bail!("provider.request_timeout_seconds must be non-zero");
@@ -466,10 +463,10 @@ impl Default for SearchConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-/// Configures retrieval jobs executed by ml-worker.
+/// Configures LiteLLM retrieval requests.
 pub struct ProviderConfig {
     #[serde(default = "default_request_timeout_seconds")]
-    /// Interactive job/result lifetime and maximum foreground wait per inference stage.
+    /// Timeout for each HTTP request, including background indexing.
     pub request_timeout_seconds: u64,
 }
 

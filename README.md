@@ -55,4 +55,5 @@ output retained beside the rendered Markdown.
 ## ML worker
 
 The [MacBook ML worker](ml-worker/README.md) runs leased transcription, denoising,
-level adjustment, text embedding, and reranking jobs. OCR integration is planned.
+and level adjustment jobs. mdstore uses LiteLLM directly for indexing and search.
+OCR integration is planned.

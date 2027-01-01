@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "ml-worker"
 version = "0.1.0"
-description = "Local leased audio enhancement, embeddings, and reranking for mdstore"
+description = "Local leased audio processing and transcription for mdstore"
 readme = "README.md"
 requires-python = ">=3.11,<3.15"
 license = "MIT"
@@ -13,8 +13,6 @@ dependencies = [
   "speech2md; sys_platform == 'darwin'",
   "numpy>=2,<3",
   "pyyaml>=6,<7",
-  "mlx-lm==0.32.2; sys_platform == 'darwin' and platform_machine == 'arm64'",
-  "transformers==5.12.1; sys_platform == 'darwin' and platform_machine == 'arm64'",
 ]
 
 [project.optional-dependencies]

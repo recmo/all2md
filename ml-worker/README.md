@@ -1,28 +1,17 @@
 # ML worker
 
 `ml-worker` pulls jobs from mdstore and processes one recipe at a time. Apple Silicon
-supports transcription, audio enhancement, text embeddings, and reranking. Linux
-supports audio enhancement; text inference and transcription require Apple Silicon
-and are not included in the Linux package. It does not run generative LLM jobs.
+supports transcription, denoising and level adjustment. Linux supports denoising
+and level adjustment. mdstore handles indexing and search directly through LiteLLM.
 
 | Recipe | Processing | Outputs |
 | --- | --- | --- |
 | `speech2md-v1` | Existing MOSS transcription/diarization and ReDimNet2 speaker reconciliation | Transcript Markdown and voiceprints |
 | `audio-enhancement-dfn3-v1` | DeepFilterNet3 denoising and optional level adjustment | Enhanced audio per role and a capture manifest with provenance |
 | `audio-levels-v1` | Level adjustment without denoising | Adjusted audio per role and a capture manifest with provenance |
-| `text-embeddings-zembed-1-v1` | ZeroEntropy zembed-1 (4B) | Normalized 2,560-dimensional vectors |
-| `text-rerank-zerank-2-v1` | ZeroEntropy zerank-2 (4B) | Ranked candidate IDs, input indices, and relevance scores |
 
-The runner advertises locally installed capabilities and claims only matching
-recipes. One long-running Python worker owns the models. It requests up to four
-embedding jobs per claim and batches their inputs locally. A reranking job already
-contains its candidate passages, so reranking and audio claims contain one job.
-Jobs retain independent validation, heartbeats, results, and retries.
-The `/worker` claim request maps recipe names to desired counts, for example
-`{"op":"claim","recipes":{"text-embeddings-zembed-1-v1":4,"speech2md-v1":1}}`.
-The response is an array of assignments of one recipe, or an empty array when idle.
-Selected text models load before the first claim and stay loaded, including while
-idle. Transcription loads MOSS and ReDimNet2 on demand; audio enhancement uses a
+The worker claims one job at a time from the locally available recipes.
+Transcription loads MOSS and ReDimNet2 on demand; audio enhancement uses a
 resident Rust DeepFilterNet helper. Both groups are evicted **five minutes after
 their last job finishes**. A maintenance thread clears idle caches even while
 another recipe is running, and never evicts a group in use. Level-only jobs do
@@ -48,22 +37,17 @@ configured on mdstore and in `MDSTORE_WORKER_TOKEN`:
 ```sh
 nix run .#ml-worker -- --list-recipes
 nix run .#ml-worker -- --server https://your-mdstore-host
-# Claim at most one batch of matching jobs, then exit:
+# Claim at most one matching job, then exit:
 nix run .#ml-worker -- --server https://your-mdstore-host --once \
-  --recipes audio-enhancement-dfn3-v1 text-embeddings-zembed-1-v1 text-rerank-zerank-2-v1
+  --recipes audio-enhancement-dfn3-v1
 ```
 
 When no jobs are available, the worker polls once a second; failed requests
 retry after ten seconds.
 
-`--cache` defaults to `~/.cache/ml-worker`. Text inference uses native MLX
-BF16 on Apple Silicon (macOS 14+). Linux workers provide audio recipes only.
+`--cache` defaults to `~/.cache/ml-worker`.
 DeepFilterNet uses a resident native Rust/CPU runtime. Nix packages the
-dependencies and embeds the DeepFilterNet3 model. The text models download
-pinned weights into the Hugging Face cache on first startup; loading disables
-remote Python code and requires safetensors. No packages or toolchains are installed at runtime.
-
-Mdstore queues retrieval through these recipes.
+dependencies and embeds the DeepFilterNet3 model.
 
 Use `--recipes speech2md-v1` for a transcription-only worker.
 Use `ml-worker` for the additional recipes; its transcription recipe uses the
@@ -155,111 +139,6 @@ Original/Enhanced selector is not implemented.
 The enhancement stage does not recover Zoom/Meet's original encoded packets or
 apply decoder-side codec restoration to those packets.
 
-### Text embeddings
-
-Source document, `jobs/embed.md`:
-
-```yaml
----
-ml:
-  namespace: documents
-  input_type: document
-  texts:
-    - id: notes/meeting.md#decision
-      text: We agreed to ship the release on Friday.
-    - id: notes/design.md#storage
-      text: The repository stores immutable, content-addressed assets.
----
-# Embed selected passages
-```
-
-```yaml
-derivations:
-  embed-passages:
-    source: jobs/embed.md
-    recipe: text-embeddings-zembed-1-v1
-    fields: [ml]
-    inputs: []
-    outputs: [vectors/passages.json]
-```
-
-The model is
-[`zeroentropy/zembed-1-embedding`](https://huggingface.co/zeroentropy/zembed-1-embedding),
-pinned to `cf13c81f3274394053d166740294f7eea4586f7a`. The worker uses the
-model's query/document ChatML prefixes and closing suffix, pools the last token,
-and L2-normalizes the 2,560-dimensional results. These conventions match the
-pinned Sentence Transformers configuration without executing its custom Python.
-Embedding-space identity includes the recipe and namespace; text vectors cannot
-use the `speakers` namespace. Queries and documents must use the same local
-recipe and revision.
-
-Outputs use mdstore's existing `space`/`records` vector artifact format, with
-record IDs, original text, input mode, model revision, and source provenance.
-Explicit derivations can participate in frozen references through
-`reference_namespace` and leased vector search. Author their passages in `ml.texts`;
-arbitrary source-body edits are not inputs to an explicit derivation.
-
-Mdstore also queues its own search chunks automatically and sends query embeddings
-and reranking through these same recipes. Workers claim these retrieval assignments
-through `/worker` and return their JSON inline in completion. Mdstore validates the
-pinned model, revision, input IDs, dimensions, normalization, and lease before
-installing document vectors into its sidecars and live search index. Retrieval
-assignments do not publish repository artifacts or create Git commits. Each attempt
-uses an isolated temporary workspace that is removed when the attempt ends. Workers
-claim the next batch immediately after processing one and wait only when idle or after an error. See
-[mdstore](../mdstore/README.md) for configuration.
-
-### Reranking
-
-Source document, `jobs/rank.md`:
-
-```yaml
----
-ml:
-  query: When is the release?
-  top_n: 1
-  texts:
-    - id: decision
-      text: We agreed to ship the release on Friday.
-    - id: storage
-      text: Assets are content-addressed.
----
-# Rank search candidates
-```
-
-```yaml
-derivations:
-  rank-passages:
-    source: jobs/rank.md
-    recipe: text-rerank-zerank-2-v1
-    fields: [ml]
-    inputs: []
-    outputs: [results/ranked.json]
-```
-
-The model is
-[`zeroentropy/zerank-2-reranker`](https://huggingface.co/zeroentropy/zerank-2-reranker),
-pinned to `5eae30d5ee3c6b2df2ef6d723bde45172d761c4c`. Each query/passage pair
-uses its pinned chat template and the raw next-token `Yes` logit, matching the
-model's current LogitScore configuration. Results preserve original indices and
-IDs, sort by descending score, and break ties by original order. Scores are not
-probabilities.
-
-Both models have 4B parameters and Apache-2.0 weights. They download on first use
-(roughly 8 GB per model on disk). Both stay loaded while jobs run one at a time,
-using native MLX BF16 on Apple Silicon (macOS 14+).
-Allow roughly 15 GiB for both resident text models before inference buffers;
-long passages use more memory.
-Both recipes batch up to 4 inputs within a 2,048-padded-token budget. Longer
-inputs run alone. Causal right padding preserves the last real token for pooling
-and scoring. The original pinned weights are unquantized.
-
-Both text recipes accept 1–256 records with unique nonempty string IDs and
-nonempty text of at most 32,768 characters. The formatted input must fit within
-32,768 model tokens (query and passage combined for reranking). Oversize inputs
-fail rather than silently truncating; split long documents into passages.
-Unknown parameters and non-finite model outputs fail the job.
-
 ## Development and remaining work
 
 ```sh
@@ -272,8 +151,7 @@ nix build .#checks.x86_64-linux.ml-worker
 
 Fixture checks exercise real HTTP transfers, recipe execution, checksum
 failure, lease loss, publication, gain control, and DeepFilterNet audio alignment.
-Tensor tests verify pooling, prefixes, and ranking without downloading weights
-when MLX is installed. Actual quality needs representative Zoom/Meet audio,
-reviewed transcripts and speaker identities, and relevance judgments for text.
+Assessing transcription quality requires representative Zoom or Meet recordings
+with reviewed transcripts and speaker identities.
 OCR integration, codec restoration, launchd deployment, and the WebUI enhancement
 selector remain separate work.
